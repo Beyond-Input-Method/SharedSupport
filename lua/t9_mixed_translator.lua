@@ -14,6 +14,7 @@ function M.init(env)
     config:set_bool("translator/enable_user_dict", false)
     -- 与主通道对齐基础分；系统词频、简拼可信度和匹配长度由原生翻译器计算。
     local quality = env.engine.schema.config:get_double("translator/initial_quality") or 0
+    env.initial_quality = quality
     config:set_double("translator/initial_quality", quality)
     return Component.ScriptTranslator(env.engine, env.mixed_schema,
                                       "translator", "script_translator")
@@ -45,6 +46,18 @@ local function learning_bonus(cand, memory)
     end
   end
   return 0
+end
+
+-- 主通道的语言模型只更新 weight，quality 仍是上下文评分前的值。
+-- 仅为首个全拼单音节恢复正向加分，沿用原生全码长度分 1，不修改候选本身。
+local function first_quality(cand, input, initial)
+  local genuine = cand:get_genuine()
+  if (genuine.type ~= "phrase" and genuine.type ~= "user_phrase") or
+      cand.start ~= 0 or cand._end ~= #input or #cand.comment ~= #input or
+      not cand.comment:match("^[a-z]+$") then return cand.quality end
+  local phrase = genuine:to_phrase()
+  if not phrase or not phrase.weight then return cand.quality end
+  return math.max(cand.quality, math.exp(phrase.weight) + initial + 1)
 end
 
 function M.func(input, seg, env)
@@ -85,6 +98,7 @@ function M.func(input, seg, env)
 
   -- 原生翻译器含匹配类型优先级，候选流不保证按 quality 递减。
   -- 两路各读有限批次后稳定排序，避免先读取全部候选才能显示首屏。
+  local first_batch = true
   local primary_done, mixed_done = false, false
   while not primary_done or not mixed_done do
     local batch = {}
@@ -106,7 +120,11 @@ function M.func(input, seg, env)
               cand = shadow
             end
           end
-          batch[#batch + 1] = {candidate = cand, source = source, order = #batch + 1}
+          local quality = cand.quality
+          if first_batch and source == 1 and accepted == 1 then
+            quality = first_quality(cand, input, env.initial_quality)
+          end
+          batch[#batch + 1] = {candidate = cand, quality = quality, source = source, order = #batch + 1}
           if accepted >= batch_size then break end
         end
       end
@@ -114,9 +132,10 @@ function M.func(input, seg, env)
     end
     if not primary_done then primary_done = collect(iter, state, 1) end
     if not mixed_done then mixed_done = collect(mixed_iter, mixed_state, 2, valid_supplement) end
+    first_batch = false
     table.sort(batch, function(a, b)
-      if a.candidate.quality ~= b.candidate.quality then
-        return a.candidate.quality > b.candidate.quality
+      if a.quality ~= b.quality then
+        return a.quality > b.quality
       end
       if a.source ~= b.source then return a.source < b.source end
       return a.order < b.order
