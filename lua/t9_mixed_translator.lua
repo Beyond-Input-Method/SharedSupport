@@ -1,13 +1,21 @@
--- 主通道用完整音节造句并补全尾音；fuzz 仅补充覆盖整个输入段的系统词条。
+-- 原生候选分数叠加有限的只读学习加分，分批排序并按需分页。
 local M = {}
+local single_key_initials = { ["2"] = "bc", ["3"] = "df", ["6"] = "mn" }
+local batch_size = 80
+local scan_size = 128
 
 function M.init(env)
-  -- 只读主用户库；不注册 memorize 回调，学习仍由原生主通道写入一次。
+  -- LuaMemory 未注册 memorize 回调，只读查询主用户词库。
   env.learning = Memory(env.engine, env.engine.schema, "translator")
   env.primary = Component.ScriptTranslator(env.engine, "translator", "script_translator")
-  -- 独立 schema 使用 fuzz 棱镜且禁用用户词库写入，学习只由主通道负责。
   local ok, mixed = pcall(function()
     env.mixed_schema = Schema("bim_t9_mixed")
+    local config = env.mixed_schema.config
+    config:set_bool("translator/enable_user_dict", false)
+    -- 与主通道对齐基础分；系统词频、简拼可信度和匹配长度由原生翻译器计算。
+    local quality = env.engine.schema.config:get_double("translator/initial_quality") or 0
+    env.initial_quality = quality
+    config:set_double("translator/initial_quality", quality)
     return Component.ScriptTranslator(env.engine, env.mixed_schema,
                                       "translator", "script_translator")
   end)
@@ -22,67 +30,124 @@ function M.fini(env)
   env.mixed_schema = nil
 end
 
--- 用真实音节编码查同一条用户记录，避免同字异音相互抬频。
-local function learned_weight(cand, memory)
+-- 加分同时依赖提交次数和原生动态权重，记录衰减后自然回落。
+-- 上限 1.5；20 次为平滑尺度；动态概率达到 0.1 时不再放大。
+local function learning_bonus(cand, memory)
   local phrase = cand:get_genuine():to_phrase()
-  if not phrase then return nil end
+  if not phrase or not memory then return 0 end
   local code = table.concat(memory:decode(phrase.code), " ")
-  if code == "" or not memory:user_lookup(code, false) then return nil end
+  if code == "" or not memory:user_lookup(code, false) then return 0 end
   for entry in memory:iter_user() do
     if entry.text == cand.text and entry.commit_count > 0 and
-        entry.custom_code:gsub("%s+$", "") == code then return entry.weight end
+        entry.custom_code:gsub("%s+$", "") == code then
+      local probability = math.exp(math.min(entry.weight, 0))
+      return 1.5 * (1 - math.exp(-entry.commit_count / 20)) *
+          math.min(probability / 0.1, 1)
+    end
   end
-  return nil
+  return 0
+end
+
+-- 主通道的语言模型只更新 weight，quality 仍是上下文评分前的值。
+-- 仅为首个全拼单音节恢复正向加分，沿用原生全码长度分 1，不修改候选本身。
+local function first_quality(cand, input, initial)
+  local genuine = cand:get_genuine()
+  if (genuine.type ~= "phrase" and genuine.type ~= "user_phrase") or
+      cand.start ~= 0 or cand._end ~= #input or #cand.comment ~= #input or
+      not cand.comment:match("^[a-z]+$") then return cand.quality end
+  local phrase = genuine:to_phrase()
+  if not phrase or not phrase.weight then return cand.quality end
+  return math.max(cand.quality, math.exp(phrase.weight) + initial + 1)
 end
 
 function M.func(input, seg, env)
   local primary = env.primary:query(input, seg)
   local iter, state = function() return nil end, nil
   if primary then iter, state = primary:iter() end
-  local first = iter(state)
-  -- 收集辅助系统词条，并从主用户库读取同拼音、同文字的真实学习权重。
-  local supplements, learned = {}, {}
-  if env.mixed and #input >= 2 and input:match("^[2-9]+$") then
+  local extra_initials = single_key_initials[input]
+  if extra_initials and env.engine.context.input ~= input then extra_initials = nil end
+  local mixed_iter, mixed_state
+  if env.mixed and (extra_initials or (#input >= 2 and input:match("^[2-9]+$"))) then
     local ok, mixed = pcall(function() return env.mixed:query(input, seg) end)
     if not ok then log.warning("九键补词查询失败，保留主通道: " .. tostring(mixed)) end
-    if ok and mixed then
-      local seen = {}
-      if first then seen[first.text] = true end
-      local scanned = 0
-      for cand in mixed:iter() do
-        scanned = scanned + 1
-        local genuine = cand:get_genuine()
-        local kind = genuine.type
-        if (kind == "phrase" or kind == "completion") and
-            cand.start == seg.start and cand._end == seg._end and
-            not seen[cand.text] then
+    if ok and mixed then mixed_iter, mixed_state = mixed:iter() end
+  end
+  local seen, primary_texts = {}, {}
+  local function valid_supplement(cand)
+    local kind = cand:get_genuine().type
+    local initial = extra_initials and cand.comment:match("^[a-z]")
+    return (not extra_initials or (initial and extra_initials:find(initial, 1, true))) and
+        (kind == "phrase" or kind == "completion" or kind == "user_phrase") and
+        cand.start == seg.start and cand._end == seg._end
+  end
+  if extra_initials or not mixed_iter then
+    for cand in iter, state do
+      seen[cand.text] = true
+      yield(cand)
+    end
+    if mixed_iter then
+      for cand in mixed_iter, mixed_state do
+        if valid_supplement(cand) and not seen[cand.text] then
           seen[cand.text] = true
-          local weight = learned_weight(cand, env.learning)
-          if weight then
-            learned[#learned + 1] = {candidate = cand, weight = weight}
-          else
-            supplements[#supplements + 1] = cand
-          end
+          yield(cand)
         end
-        if #supplements + #learned >= 8 or scanned >= 64 then break end
+      end
+    end
+    return
+  end
+
+  -- 原生翻译器含匹配类型优先级，候选流不保证按 quality 递减。
+  -- 两路各读有限批次后稳定排序，避免先读取全部候选才能显示首屏。
+  local first_batch = true
+  local primary_done, mixed_done = false, false
+  while not primary_done or not mixed_done do
+    local batch = {}
+    local function collect(next_cand, source_state, source, accept)
+      local accepted = 0
+      for _ = 1, scan_size do
+        local cand = next_cand(source_state)
+        if not cand then return true end
+        if not seen[cand.text] and (not accept or accept(cand)) then
+          accepted = accepted + 1
+          if source == 1 then
+            primary_texts[cand.text] = true
+          elseif not primary_texts[cand.text] then
+            local bonus = learning_bonus(cand, env.learning)
+            if bonus > 0 then
+              -- 使用影子候选，重复刷新时不会累加到原生候选的 quality 上。
+              local shadow = ShadowCandidate(cand, cand.type, cand.text, cand.comment)
+              shadow.quality = cand.quality + bonus
+              cand = shadow
+            end
+          end
+          local quality = cand.quality
+          if first_batch and source == 1 and accepted == 1 then
+            quality = first_quality(cand, input, env.initial_quality)
+          end
+          batch[#batch + 1] = {candidate = cand, quality = quality, source = source, order = #batch + 1}
+          if accepted >= batch_size then break end
+        end
+      end
+      return false
+    end
+    if not primary_done then primary_done = collect(iter, state, 1) end
+    if not mixed_done then mixed_done = collect(mixed_iter, mixed_state, 2, valid_supplement) end
+    first_batch = false
+    table.sort(batch, function(a, b)
+      if a.quality ~= b.quality then
+        return a.quality > b.quality
+      end
+      if a.source ~= b.source then return a.source < b.source end
+      return a.order < b.order
+    end)
+    for _, item in ipairs(batch) do
+      local cand = item.candidate
+      if not seen[cand.text] then
+        seen[cand.text] = true
+        yield(cand)
       end
     end
   end
-
-  -- 仅真实学习过的整段词条可越过主首选；未学习时保持原有造句顺序。
-  local first_weight = first and learned_weight(first, env.learning)
-  if first_weight then
-    table.insert(learned, 1, {candidate = first, weight = first_weight})
-  end
-  for index, item in ipairs(learned) do item.order = index end
-  table.sort(learned, function(a, b)
-    if a.weight == b.weight then return a.order < b.order end
-    return a.weight > b.weight
-  end)
-  for _, item in ipairs(learned) do yield(item.candidate) end
-  if first and not first_weight then yield(first) end
-  for _, cand in ipairs(supplements) do yield(cand) end
-  for cand in iter, state do yield(cand) end
 end
 
 return M
