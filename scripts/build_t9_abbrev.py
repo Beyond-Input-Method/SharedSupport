@@ -33,7 +33,7 @@ def top_entries(lines, limit):
             entries[key] = score, code
     # 稳定排序，同权重沿用导出顺序，保留多音词的不同简码。
     if len(entries) < limit:
-        raise ValueError(f'简码词条不足 {limit}，请重新编译 bim-pinyin 并检查导出表')
+        raise ValueError(f'简码词条不足 {limit}，请检查公共 rime_ice 词典和导出表')
     for key in sorted(entries, key=lambda k: entries[k][0], reverse=True)[:limit]:
         weight, code = entries[key]
         # 用一个原子编码保留读音，prism 只索引首字母。Lua 以此恢复主词库音节。
@@ -105,7 +105,7 @@ def build(ensure=False):
                       'use_preset_vocabulary: false\n...\n')
             for row in top_entries(source, LIMIT):
                 print(*row, sep='\t', file=out)
-        shutil.copyfile(SHARED / SCHEMA, stage / SCHEMA)
+        shutil.copy2(SHARED / SCHEMA, stage / SCHEMA)
         compile_schema(stage / SCHEMA)
         files = [dictionary] + [compiled / name for name in OUTPUTS]
         if any(not f.stat().st_size for f in files):
