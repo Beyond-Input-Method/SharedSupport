@@ -2,18 +2,16 @@
 schema:
   schema_id: bim_t9_mixed
   name: 九键简拼补词
-  version: "1.0.0"
+  version: "1.1.0"
 
-# 主方案负责输入字符和数字映射，此处在数字映射前插入两条简拼规则。
 speller:
-  __include: bim_t9.schema.yaml:/speller
-
-__patch:
-  speller/algebra/@before 0: fuzz/^([a-z]).+$/$1/
-  speller/algebra/@before 1: fuzz/^([zcs]h).+$/$1/
+  alphabet: "23456789"
+  algebra:
+    - xform/([a-z])[a-z]*_?/$1/
+    - xlit/abcdefghijklmnopqrstuvwxyz/22233344455566677778889999/
 
 translator:
-  dictionary: rime_ice
+  dictionary: bim_t9_abbrev
   prism: bim_t9_mixed
   enable_completion: false
   enable_user_dict: false

@@ -4,6 +4,44 @@ local single_key_initials = { ["2"] = "bc", ["3"] = "df", ["6"] = "mn" }
 local batch_size = 80
 local scan_size = 128
 
+-- 编号只在各自词典中有效。读取当前主表的真实编号，避免依赖构建时的音节顺序。
+local function syllable_ids(memory)
+  local ids = {}
+  local id = 0
+  while true do
+    local code = Code()
+    code:push(id)
+    local syllable = memory:decode(code)[1]
+    if not syllable or syllable == "" then return ids end
+    ids[syllable] = id
+    id = id + 1
+  end
+end
+
+-- 只转换独立简码库的词条，交回主翻译器原生学习、撤销及删除。
+local function primary_phrase(cand, env)
+  if not env.ids then return cand end
+  local entry = DictEntry()
+  entry.text = cand.text
+  local original = cand:get_genuine():to_phrase()
+  if not original then return nil end
+  entry.weight = original.weight
+  local code = entry.code
+  local reading = cand.comment
+  if not reading or not reading:match("^[a-z][a-z_]*$") then return nil end
+  for syllable in reading:gmatch("[^_]+") do
+    local id = env.ids[syllable]
+    if not id then return nil end
+    code:push(id)
+  end
+  entry.code = code
+  entry.comment = reading:gsub("([a-z])[a-z]*_?", "%1")
+  entry.preedit = cand.preedit
+  local phrase = Phrase(env.learning, cand.type, cand.start, cand._end, entry)
+  phrase.quality = cand.quality
+  return phrase:toCandidate()
+end
+
 function M.init(env)
   -- LuaMemory 未注册 memorize 回调，只读查询主用户词库。
   env.learning = Memory(env.engine, env.engine.schema, "translator")
@@ -11,6 +49,9 @@ function M.init(env)
   local ok, mixed = pcall(function()
     env.mixed_schema = Schema("bim_t9_mixed")
     local config = env.mixed_schema.config
+    if config:get_string("translator/dictionary") == "bim_t9_abbrev" then
+      env.ids = syllable_ids(env.learning)
+    end
     config:set_bool("translator/enable_user_dict", false)
     -- 与主通道对齐基础分；系统词频、简拼可信度和匹配长度由原生翻译器计算。
     local quality = env.engine.schema.config:get_double("translator/initial_quality") or 0
@@ -24,6 +65,7 @@ function M.init(env)
 end
 
 function M.fini(env)
+  env.ids = nil
   env.learning = nil
   env.primary = nil
   env.mixed = nil
@@ -88,8 +130,11 @@ function M.func(input, seg, env)
     if mixed_iter then
       for cand in mixed_iter, mixed_state do
         if valid_supplement(cand) and not seen[cand.text] then
-          seen[cand.text] = true
-          yield(cand)
+          local converted = primary_phrase(cand, env)
+          if converted then
+            seen[cand.text] = true
+            yield(converted)
+          end
         end
       end
     end
@@ -108,24 +153,27 @@ function M.func(input, seg, env)
         local cand = next_cand(source_state)
         if not cand then return true end
         if not seen[cand.text] and (not accept or accept(cand)) then
-          accepted = accepted + 1
-          if source == 1 then
-            primary_texts[cand.text] = true
-          elseif not primary_texts[cand.text] then
-            local bonus = learning_bonus(cand, env.learning)
-            if bonus > 0 then
-              -- 使用影子候选，重复刷新时不会累加到原生候选的 quality 上。
-              local shadow = ShadowCandidate(cand, cand.type, cand.text, cand.comment)
-              shadow.quality = cand.quality + bonus
-              cand = shadow
+          if source == 2 then cand = primary_phrase(cand, env) end
+          if cand then
+            accepted = accepted + 1
+            if source == 1 then
+              primary_texts[cand.text] = true
+            elseif not primary_texts[cand.text] then
+              local bonus = learning_bonus(cand, env.learning)
+              if bonus > 0 then
+                -- 使用影子候选，重复刷新时不会累加到原生候选的 quality 上。
+                local shadow = ShadowCandidate(cand, cand.type, cand.text, cand.comment)
+                shadow.quality = cand.quality + bonus
+                cand = shadow
+              end
             end
+            local quality = cand.quality
+            if first_batch and source == 1 and accepted == 1 then
+              quality = first_quality(cand, input, env.initial_quality)
+            end
+            batch[#batch + 1] = {candidate = cand, quality = quality, source = source, order = #batch + 1}
+            if accepted >= batch_size then break end
           end
-          local quality = cand.quality
-          if first_batch and source == 1 and accepted == 1 then
-            quality = first_quality(cand, input, env.initial_quality)
-          end
-          batch[#batch + 1] = {candidate = cand, quality = quality, source = source, order = #batch + 1}
-          if accepted >= batch_size then break end
         end
       end
       return false
