@@ -6,7 +6,21 @@
 `bim_t9` 主通道仅使用完整音节生成词句，并启用末尾音节补全，避免末尾只输入一个码时，
 整串数字退化为逐码简拼造句。九键一个数字对应多个字母，补全不保证猜中尚未输入的尾音。
 
-通过 `lua/t9_mixed_translator.lua` 调用独立的 `bim_t9_mixed` fuzz 棱镜补充简拼词条。
+在 BIM 单仓的 `resources/SharedSupport` 下执行 `python3 scripts/build_t9_abbrev.py`，
+使用单仓 `tools/rime` 在临时目录编译 `rime_ice`，生成公共 `bim_t9_abbrev.dict.yaml`。
+按导出权重选前 20 万条，按汉字词和首字母串去重，保留权重最高的完整读音。
+例如“你好”使用单个编码 `ni_hao`，由 `bim_t9_mixed.schema.yaml` 转为 `nh` 再映射到 `64`。
+固定词库不覆盖全部低频词或任意全简混拼。更新词典后将生成的 YAML 一并提交。
+
+构建时用 `python3 scripts/build_t9_abbrev.py --ensure` 检查输入及产物摘要。
+公共 build 下的简码 table、reverse、prism 和已编译方案会同步到已有的
+`../space/schemas/bim-pinyin/build`。缓存缺失或损坏会自动重建。
+脚本不依赖客户端工程。运行 `python3 -B scripts/tests/test_t9_abbrev.py` 测试筛选规则。
+三端更新资源后需重新部署，同版本覆盖可能保留用户目录里的旧 prism。
+
+`lua/t9_mixed_translator.lua` 通过独立的 `bim_t9_mixed` 翻译器补充简拼词条。
+补词按原始读音和主词典当前音节编号重建 Phrase，让全拼与简拼共用原生学习记录。
+加载旧的 rime_ice 补词方案时继续使用原来的词条。
 多键候选以原生 quality 为基础，补词叠加有限的只读学习加分后分批排序，同分优先主通道。
 首批主通道首选覆盖完整输入且注释为等长单音节拼音时，按上下文权重重算混排分，取原分和重算分的较大值。该分数仅用于排序。
 每路每批收录 80 项、最多扫描 128 项；后续批次按分页需求继续读取，跨批次不保证全局降序。
@@ -19,8 +33,8 @@
 
 补词翻译器设置 `enable_user_dict: false`，Lua Memory 不注册 memorize 回调，仅查询学习记录。
 用户学习写入由主通道负责，排序不依赖原生 enable_learning 扩展。
-更新时需同时部署两个 schema、两个 prism 和 Lua 文件；`bim_t9_mixed` 仅作为依赖，
+更新时需同时部署两个 schema、两个 prism、简码词库和 Lua 文件；`bim_t9_mixed` 仅作为依赖，
 不要单独加入方案列表。若补词 schema/prism 缺失或加载失败，则退回主通道。
 
-`5468` 可通过补词通道恢复“今天”；完整输入 `962496542` 可匹配“我爱我家”。
+`58` 可用“今天”的首字母简码 `jt` 查询；完整输入 `962496542` 可匹配“我爱我家”。
 `96249654` 仍可按 `wo+ai+wo+ji` 造句，不能把只覆盖7码的“我爱我家”当作整段匹配。
