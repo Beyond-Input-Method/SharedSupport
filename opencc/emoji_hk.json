@@ -1,0 +1,27 @@
+{
+  "name": "Chinese to Emoji (Hong Kong)",
+  "segmentation": {
+    "type": "mmseg",
+    "dict": {
+      "type": "text",
+      "file": "emoji_hk.txt"
+    }
+  },
+  "conversion_chain": [
+    {
+      "dict": {
+        "type": "group",
+        "dicts": [
+          {
+            "type": "text",
+            "file": "emoji_hk.txt"
+          },
+          {
+            "type": "text",
+            "file": "others_hk.txt"
+          }
+        ]
+      }
+    }
+  ]
+}
